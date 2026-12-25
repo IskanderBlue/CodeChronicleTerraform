@@ -93,11 +93,11 @@ http {
     # no proxy_cache_valid nothing else is kept.  nginx also keeps nothing that
     # carries Set-Cookie.  deploy-web.sh clears the cache on every deploy.
     #
-    # inactive is longer than the app's 7 days, so an entry expires by its own
-    # time and not by disuse.  max_size is far above the ~400 MB the whole
-    # free-tier corpus needs.
+    # inactive is longer than the app's 30 days (ORIGIN_CACHE_SECONDS), so an
+    # entry expires by its own time and not by disuse.  max_size is far above
+    # the ~400 MB the whole free-tier corpus needs.
     proxy_cache_path /var/cache/nginx/pages levels=1:2 keys_zone=pages:10m
-                     max_size=1g inactive=8d use_temp_path=off;
+                     max_size=1g inactive=31d use_temp_path=off;
     server {
         listen 80;
         server_name _;
@@ -130,8 +130,11 @@ http {
             # A session cookie means a reader the tier gate may treat
             # differently.  Never answer that request from the cache, and
             # never keep its answer.  The edge cache rule uses the same test.
-            proxy_cache_bypass $cookie_sessionid;
-            proxy_no_cache $cookie_sessionid;
+            #
+            # A messages cookie holds a notice Django has not shown yet, such
+            # as "You have signed out".  A kept page cannot show it.
+            proxy_cache_bypass $cookie_sessionid $cookie_messages;
+            proxy_no_cache $cookie_sessionid $cookie_messages;
             # Two bots asking for one new page at once cost one render.
             proxy_cache_lock on;
             # If Django or Neon fails, an expired copy is better than an error.
