@@ -42,15 +42,6 @@ resource "google_secret_manager_secret_iam_member" "deploy_owner" {
   member    = "serviceAccount:github-actions-deploy@${var.project_id}.iam.gserviceaccount.com"
 }
 
-# DELETE THIS BLOCK after one deploy has passed with the two grants above.  It
-# opens every secret to the VM.  An older deploy workflow needs it, because
-# there the VM reads the owner secret.
-resource "google_project_iam_member" "secret_accessor" {
-  project = var.project_id
-  role    = "roles/secretmanager.secretAccessor"
-  member  = "serviceAccount:${google_service_account.vm.email}"
-}
-
 resource "google_project_iam_member" "log_writer" {
   project = var.project_id
   role    = "roles/logging.logWriter"
