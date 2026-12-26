@@ -13,6 +13,38 @@ resource "google_service_account" "vm" {
   project      = var.project_id
 }
 
+locals {
+  # The secrets that the VM reads: the app's own, and the certificate for nginx.
+  # Not database_url_owner: the app runs with this account, so a break-in there
+  # would get the owner role.  app_runtime_secrets is not made by Terraform.
+  vm_secrets = toset([
+    "app_runtime_secrets",
+    "cf_origin_cert",
+    "cf_origin_key",
+    "database_url",
+    "django_secret_key",
+  ])
+}
+
+resource "google_secret_manager_secret_iam_member" "vm" {
+  for_each  = local.vm_secrets
+  project   = var.project_id
+  secret_id = each.key
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.vm.email}"
+}
+
+# The deploy reads the owner's connection string for the migration step.
+resource "google_secret_manager_secret_iam_member" "deploy_owner" {
+  project   = var.project_id
+  secret_id = "database_url_owner"
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:github-actions-deploy@${var.project_id}.iam.gserviceaccount.com"
+}
+
+# DELETE THIS BLOCK after one deploy has passed with the two grants above.  It
+# opens every secret to the VM.  An older deploy workflow needs it, because
+# there the VM reads the owner secret.
 resource "google_project_iam_member" "secret_accessor" {
   project = var.project_id
   role    = "roles/secretmanager.secretAccessor"

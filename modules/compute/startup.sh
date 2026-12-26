@@ -217,6 +217,10 @@ UNIT
 systemctl daemon-reload
 systemctl enable --now cc-backup.timer
 
+# An exact version and digest, from the stable branch.  The old tag,
+# 1.27-alpine, was a branch that nginx no longer fixes, and its last update was
+# in April 2025.  1.30.9 fixes CVE-2026-125283, which needs an alias with
+# try_files, as /static/ has above.  New faults: nginx.org/en/security_advisories.html
 docker run -d \
   --name codechroniclenet-nginx \
   --restart unless-stopped \
@@ -225,4 +229,4 @@ docker run -d \
   -v ./origin.pem:/etc/nginx/certs/origin.pem:ro \
   -v ./origin-key.pem:/etc/nginx/certs/origin-key.pem:ro \
   -v staticfiles:/staticfiles:ro \
-  nginx:1.27-alpine
+  nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
