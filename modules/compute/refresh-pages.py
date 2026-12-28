@@ -162,7 +162,9 @@ def walk(site, scope):
         if status == 0 or status >= 500:
             failures += 1
             print("FAILED %s %s" % (status, path), flush=True)
-            if failures >= MAX_FAILURES_IN_A_ROW:
+            # Neighbour pages can share one fault, so a series of failures is a
+            # reason to stop only when the app itself does not answer.
+            if failures >= MAX_FAILURES_IN_A_ROW and site.get("/api/health")[0] != 200:
                 return False
         else:
             failures = 0
