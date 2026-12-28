@@ -6,7 +6,9 @@
 *.tfstate.*.backup
 *.tfvars
 !*.tfvars.example
-.terraform.lock.hcl
+# Terraform uses the lock file of the root module only, so git keeps the ones in
+# envs/ and ignores a stray one from an `init` inside a module.
+modules/**/.terraform.lock.hcl
 crash.log
 override.tf
 override.tf.json
