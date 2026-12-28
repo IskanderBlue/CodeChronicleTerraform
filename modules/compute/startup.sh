@@ -83,9 +83,9 @@ http {
     }
     default_type application/octet-stream;
 
-    upstream django_app {
-        server 127.0.0.1:8000;
-    }
+    # deploy-web.sh writes this file: "upstream django_app", with the port of
+    # the live app.
+    include /etc/nginx/upstream/django.conf;
 
     # The page cache.  A crawler asks for the same read page again days later,
     # after the one-hour edge copy has gone, and each request woke the Neon
@@ -120,8 +120,18 @@ http {
         server_name _;
         return 301 https://$host$request_uri;
     }
+    # The site has one address.  A second host had its own copy of each page, so
+    # the crawlers woke the database two times for one page.  308 is a permanent
+    # redirect that keeps the method: a POST stays a POST.
     server {
         listen 443 ssl;
+        server_name app.${domain};
+        ssl_certificate /etc/nginx/certs/origin.pem;
+        ssl_certificate_key /etc/nginx/certs/origin-key.pem;
+        return 308 https://www.${domain}$request_uri;
+    }
+    server {
+        listen 443 ssl default_server;
         server_name _;
         ssl_certificate /etc/nginx/certs/origin.pem;
         ssl_certificate_key /etc/nginx/certs/origin-key.pem;
@@ -141,7 +151,7 @@ http {
 
             proxy_cache pages;
             # The host is in the key: a page names its own origin in the
-            # canonical link, and www, app and the apex all serve it.
+            # canonical link, and more than one host can reach this server.
             proxy_cache_key "$scheme$host$request_uri";
             proxy_ignore_headers Cache-Control Expires;
             # A session cookie means a reader the tier gate may treat
@@ -165,11 +175,17 @@ http {
 }
 NGINX
 
-docker rm -f codechroniclenet-nginx 2>/dev/null || true
+# The first boot of a VM has no live app yet.  Keep a file that exists: it says
+# which port the live app uses.
+mkdir -p nginx-upstream
+if [ ! -s nginx-upstream/django.conf ]; then
+  echo "upstream django_app { server 127.0.0.1:8000; }" > nginx-upstream/django.conf
+fi
 
-docker volume create staticfiles 2>/dev/null || true
-
-bash /home/codechroniclenet/deploy-web.sh ${app_image}
+docker volume create staticfiles >/dev/null
+# The page cache.  In a volume, because this script makes a new nginx container,
+# and to fill an empty cache takes two hours of database time.
+docker volume create page-cache >/dev/null
 
 # Daily off-host encrypted backup of the irreproducible user data.
 # CodeChronicle: tasks/complete/security-hardening-rollout.md, B7.
@@ -277,10 +293,14 @@ UNIT
 systemctl daemon-reload
 systemctl enable --now cc-backup.timer cc-pages-all.timer
 
+# nginx starts before the app: it answers from the page cache at once, and
+# deploy-web.sh tells it which port the app uses.
+#
 # An exact version and digest, from the stable branch.  The old tag,
 # 1.27-alpine, was a branch that nginx no longer fixes, and its last update was
 # in April 2025.  1.30.9 fixes CVE-2026-125283, which needs an alias with
 # try_files, as /static/ has above.  New faults: nginx.org/en/security_advisories.html
+docker rm -f codechroniclenet-nginx 2>/dev/null || true
 docker run -d \
   --name codechroniclenet-nginx \
   --restart unless-stopped \
@@ -288,9 +308,11 @@ docker run -d \
   -v ./nginx.conf:/etc/nginx/nginx.conf:ro \
   -v ./origin.pem:/etc/nginx/certs/origin.pem:ro \
   -v ./origin-key.pem:/etc/nginx/certs/origin-key.pem:ro \
+  -v ./nginx-upstream:/etc/nginx/upstream:ro \
   -v staticfiles:/staticfiles:ro \
+  -v page-cache:/var/cache/nginx/pages \
   nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
 
-# nginx is new, so its cache is empty.  Fill it.  The pending scope is "all",
-# from deploy-web.sh above.
-systemctl restart --no-block cc-pages.service
+# Last, because it needs nginx and the units above.  If the app already answers,
+# there is no outage.  At the end, it starts the page job.
+bash /home/codechroniclenet/deploy-web.sh ${app_image}

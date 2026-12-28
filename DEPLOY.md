@@ -242,6 +242,21 @@ state, not destroyed.)
 > (`reset` re-runs the startup script. A normal app redeploy does *not* — it only
 > restarts the container with the existing `.env`.)
 
+The app has one public host, `www`. nginx sends each request for `app.<domain>`
+to `www` with a 308 redirect (`modules/compute/startup.sh`). The `app` record
+stays, because old links use it.
+
+### Apply a change of the startup script
+
+The VM runs the startup script only at boot. To run it without a reboot:
+
+```bash
+gcloud compute ssh codechroniclenet-vm --zone=us-central1-a --tunnel-through-iap --command="sudo systemd-run --unit=cc-startup-now --collect /usr/bin/google_metadata_script_runner startup"
+```
+
+This makes a new nginx container, so the site does not answer for a few seconds.
+The page cache is in the Docker volume `page-cache`, and it stays.
+
 After the new host resolves, update Django's Site record so allauth builds email
 links against the canonical host — see Post-Deploy step 3.
 
@@ -357,8 +372,14 @@ The automated path is:
 3. GitHub Actions pushes `ghcr.io/iskanderblue/codechroniclenet:latest` and `ghcr.io/iskanderblue/codechroniclenet:<git-sha>`.
 4. GitHub Actions authenticates to GCP with OIDC.
 5. GitHub Actions connects to `codechroniclenet-vm` through IAP and runs the VM-local deploy script.
-6. The new container starts, runs `migrate` and `collectstatic`, and serves traffic.
-7. GitHub Actions smoke-tests `https://app.<domain>/api/health`.
+6. The new container starts beside the old one, on the free port (8000 or 8001).
+   When it answers, nginx moves to its port, and the old container stops.
+7. GitHub Actions smoke-tests `https://www.<domain>/api/health`.
+
+A deploy has no outage. If the new container does not start, the old one stays
+live and the deploy fails. For some minutes, the old code and the new code use
+the database at the same time. So a migration must not remove a column that the
+old code reads. Remove such a column in a later deploy.
 
 No `terraform apply` is needed unless you're changing infrastructure (VM size, firewall rules, secrets, etc.).
 

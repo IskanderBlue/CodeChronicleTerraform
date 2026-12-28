@@ -1,48 +1,189 @@
 #!/bin/bash
+# Replace the running app with a new image, with no outage.
+#
+#   deploy-web.sh [image] [pages]
+#
+# Two containers run for a few minutes.  The new one starts on the port that is
+# free (8000 or 8001) while the old one answers.  When the new one answers too,
+# nginx moves to its port, and only then does the old one stop.  If the new one
+# does not start, the old one stays: the script fails and changes nothing.
+#
+# The live container always has the name codechroniclenet-web.  The backup units
+# and the deploy workflow use that name.
 set -euo pipefail
 
 DEFAULT_IMAGE="${app_image}"
-
-if [ "$#" -gt 0 ]; then
-  IMAGE="$1"
-else
-  IMAGE=""
-fi
-
-if [ -z "$IMAGE" ]; then
-  IMAGE="$DEFAULT_IMAGE"
-fi
-
+IMAGE="$${1:-$DEFAULT_IMAGE}"
 # The pages that the new image can change: all, none, or paths with commas.
 # The deploy workflow finds them (scripts/page_cache_scope.py in the app).
-PAGES="$${2:-all}"
+PAGES="$${2:-}"
 
 if [ -z "$IMAGE" ]; then
   echo "Usage: deploy-web.sh <image> [pages]"
   exit 1
 fi
 
-docker pull "$IMAGE"
-docker volume create staticfiles >/dev/null
-docker rm -f codechroniclenet-web 2>/dev/null || true
+LIVE=codechroniclenet-web
+NEXT=codechroniclenet-web-next
+NGINX=codechroniclenet-nginx
+HOME_DIR=/home/codechroniclenet
+UPSTREAM="$HOME_DIR/nginx-upstream/django.conf"
+# An idle VM needs 2.5 minutes.  This one also answers readers at the same time.
+START_TIMEOUT_SECONDS=600
 
+exec 9>/run/cc-deploy.lock
+flock -w 900 9 || { echo "Another deploy is still running" >&2; exit 1; }
+
+# The port in the nginx file is the one record of which container is live.
+live_port() { sed -n 's/.*127\.0\.0\.1:\([0-9]*\).*/\1/p' "$UPSTREAM"; }
+
+port_of() {
+  docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$1" 2>/dev/null |
+    sed -n 's/^GUNICORN_BIND=127\.0\.0\.1://p'
+}
+
+exists() { docker inspect "$1" >/dev/null 2>&1; }
+
+answers() {
+  # The app writes no page view for this agent.
+  curl -fsS -o /dev/null --max-time "$3" -A CodeChronicle-page-refresh \
+    -H 'Host: localhost' -H 'X-Forwarded-Proto: https' \
+    "http://127.0.0.1:$1$2" 2>/dev/null
+}
+
+point_nginx_at() {
+  # Written in place, and nginx reads it only at a reload.
+  echo "upstream django_app { server 127.0.0.1:$1; }" >"$UPSTREAM"
+  docker exec "$NGINX" nginx -t -q && docker exec "$NGINX" nginx -s reload
+}
+
+# The old container gives its name and goes.  Nothing new arrives there now, and
+# gunicorn finishes the requests that it has.
+finish_switch() {
+  docker update --restart unless-stopped --cpu-shares 1024 "$NEXT" >/dev/null
+  if exists "$LIVE"; then
+    docker stop -t 60 "$LIVE" >/dev/null
+    docker rm "$LIVE" >/dev/null
+  fi
+  docker rename "$NEXT" "$LIVE"
+}
+
+# A deploy that lost its connection can leave a second container.
+if exists "$NEXT"; then
+  if [ "$(port_of "$NEXT")" = "$(live_port)" ]; then
+    echo "Completing the switch of an earlier deploy"
+    finish_switch
+  else
+    docker rm -f "$NEXT" >/dev/null
+  fi
+fi
+
+docker pull -q "$IMAGE"
+docker volume create staticfiles >/dev/null
+
+if [ -z "$PAGES" ]; then
+  # The same image makes the same pages.
+  if [ "$(docker inspect -f '{{.Image}}' "$LIVE" 2>/dev/null)" = \
+    "$(docker image inspect -f '{{.Id}}' "$IMAGE")" ]; then
+    PAGES=none
+  else
+    PAGES=all
+  fi
+fi
+
+OLD_PORT="$(live_port)"
+if [ "$OLD_PORT" = 8000 ]; then NEW_PORT=8001; else NEW_PORT=8000; fi
+
+OVERLAP=no
+SWITCHED=no
+
+# On each way out before the switch, the old app gets everything back.
+undo() {
+  status=$?
+  trap - EXIT
+  # A lost connection also closes the output.  Finish the work all the same.
+  trap '' PIPE
+  set +e
+  if [ "$SWITCHED" = no ] && [ "$status" -ne 0 ]; then
+    echo "The new app is not live.  Its last lines:" >&2
+    docker logs --tail 40 "$NEXT" >&2 || true
+    docker rm -f "$NEXT" >/dev/null 2>&1 || true
+    if [ "$OVERLAP" = yes ]; then
+      docker kill -s TTIN "$LIVE" >/dev/null || true
+      echo "The old app still answers." >&2
+    fi
+    # Continue the page job, which stopped below.  Its scope is still pending.
+    python3 "$HOME_DIR/refresh-pages.py" --request none || true
+  fi
+  exit "$status"
+}
+trap undo EXIT
+trap 'exit 1' HUP INT TERM
+
+# The page job would use the one worker that stays.
+systemctl stop cc-pages.service 2>/dev/null || true
+
+if exists "$LIVE"; then
+  if answers "$OLD_PORT" /api/health 20; then
+    # Two apps do not fit in 966 MB beside a worker that is full of old pages.
+    # TTOU stops one worker of the old app after its current request.
+    docker kill -s TTOU "$LIVE" >/dev/null
+    OVERLAP=yes
+  else
+    # It answers nobody, for example after a boot of the VM.  Free its memory.
+    docker rm -f "$LIVE" >/dev/null
+  fi
+fi
+
+# No restart policy yet: a container that cannot start must stop, so that the
+# loop below sees it.  The low CPU share leaves the processor to the readers.
 docker run -d \
-  --name codechroniclenet-web \
-  --restart unless-stopped \
-  --env-file /home/codechroniclenet/.env \
+  --name "$NEXT" \
+  --restart no \
+  --cpu-shares 256 \
+  --env-file "$HOME_DIR/.env" \
+  --env "GUNICORN_BIND=127.0.0.1:$NEW_PORT" \
   --network host \
   -v staticfiles:/app/staticfiles \
-  "$IMAGE"
+  "$IMAGE" >/dev/null
+
+deadline=$((SECONDS + START_TIMEOUT_SECONDS))
+least=999999
+# The start page too: it needs the templates and the database.
+until answers "$NEW_PORT" /api/health 10 && answers "$NEW_PORT" / 45; do
+  available=$(awk '/^MemAvailable/ {print int($2 / 1024)}' /proc/meminfo)
+  if [ "$available" -lt "$least" ]; then least=$available; fi
+  if [ "$(docker inspect -f '{{.State.Running}}' "$NEXT")" != true ]; then
+    echo "The new app stopped" >&2
+    exit 1
+  fi
+  if [ "$SECONDS" -ge "$deadline" ]; then
+    echo "The new app did not answer in $START_TIMEOUT_SECONDS seconds" >&2
+    exit 1
+  fi
+  sleep 2
+done
+echo "The new app answers on port $NEW_PORT (least memory available: $least MB)"
+
+if ! point_nginx_at "$NEW_PORT"; then
+  echo "nginx refused the new port" >&2
+  echo "upstream django_app { server 127.0.0.1:$OLD_PORT; }" >"$UPSTREAM"
+  exit 1
+fi
+SWITCHED=yes
+
+# The reload is not instant: an old nginx process can still send a request.
+sleep 5
+finish_switch
 
 # Replace the cached pages that the new image can change, one at a time.  Do not
 # empty the cache here.  An empty cache sends every crawler to the database at
 # once: on 27 December 2026, one crawler then got 165 timeouts in five minutes.
 # The old web container is already gone, so no old page can come back.
 #
-# On the first boot the service does not exist yet, and startup.sh starts it
-# later.  Another failure must not fail the deploy: the app already runs.  The
-# timer then replaces the pages.
-/usr/bin/python3 /home/codechroniclenet/refresh-pages.py --request "$PAGES" ||
+# A failure must not fail the deploy: the app already runs.  The timer then
+# replaces the pages.
+python3 "$HOME_DIR/refresh-pages.py" --request "$PAGES" ||
   echo "WARNING: the page refresh did not start" >&2
 
 # Every deploy pulls a new SHA-tagged image, so no tag is ever reused and
