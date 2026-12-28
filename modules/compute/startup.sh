@@ -66,6 +66,10 @@ ${deploy_script}
 DEPLOY
 chmod 755 /home/codechroniclenet/deploy-web.sh
 
+cat > refresh-pages.py <<'REFRESH'
+${refresh_script}
+REFRESH
+
 cat > nginx.conf <<'NGINX'
 events {}
 http {
@@ -91,13 +95,26 @@ http {
     # only on an anonymous 200 from a read page (web/http_cache.py in the app).
     # proxy_ignore_headers below makes that header the only signal, and with
     # no proxy_cache_valid nothing else is kept.  nginx also keeps nothing that
-    # carries Set-Cookie.  deploy-web.sh clears the cache on every deploy.
+    # carries Set-Cookie.  refresh-pages.py replaces the pages that change.
     #
     # inactive is longer than the app's 30 days (ORIGIN_CACHE_SECONDS), so an
     # entry expires by its own time and not by disuse.  max_size is far above
     # the ~400 MB the whole free-tier corpus needs.
     proxy_cache_path /var/cache/nginx/pages levels=1:2 keys_zone=pages:10m
                      max_size=1g inactive=31d use_temp_path=off;
+
+    # Only refresh-pages.py, on this machine, can ask for a new copy.  From
+    # another address the header does nothing, or anybody could use it to wake
+    # the database with each request.
+    geo $from_this_vm {
+        default 0;
+        127.0.0.1 1;
+    }
+    map "$from_this_vm$http_x_page_refresh" $page_refresh {
+        default "";
+        "11" 1;
+    }
+
     server {
         listen 80;
         server_name _;
@@ -133,7 +150,9 @@ http {
             #
             # A messages cookie holds a notice Django has not shown yet, such
             # as "You have signed out".  A kept page cannot show it.
-            proxy_cache_bypass $cookie_sessionid $cookie_messages;
+            # $page_refresh is in the first line only: nginx does not answer
+            # from the cache, but it keeps the new answer over the old one.
+            proxy_cache_bypass $cookie_sessionid $cookie_messages $page_refresh;
             proxy_no_cache $cookie_sessionid $cookie_messages;
             # Two bots asking for one new page at once cost one render.
             proxy_cache_lock on;
@@ -214,8 +233,49 @@ RandomizedDelaySec=300
 WantedBy=timers.target
 UNIT
 
+# Fills the page cache, and replaces the pages that a deploy changed.  See
+# refresh-pages.py.  `journalctl -u cc-pages` shows what it did.
+cat > /etc/systemd/system/cc-pages.service <<'UNIT'
+[Unit]
+Description=Fill and refresh the CodeChronicle page cache
+Requires=docker.service
+After=docker.service
+StartLimitIntervalSec=6h
+StartLimitBurst=5
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /home/codechroniclenet/refresh-pages.py --run www.${domain}
+Nice=10
+Restart=on-failure
+RestartSec=15min
+UNIT
+
+# Replaces every page before its 30 days end.  Without this, the pages of one
+# walk also expire together, and the crawlers fill the cache again one by one.
+cat > /etc/systemd/system/cc-pages-all.service <<'UNIT'
+[Unit]
+Description=Ask for a refresh of every cached CodeChronicle page
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /home/codechroniclenet/refresh-pages.py --request all
+UNIT
+
+cat > /etc/systemd/system/cc-pages-all.timer <<'UNIT'
+[Unit]
+Description=Refresh every cached CodeChronicle page two times a month
+
+[Timer]
+OnCalendar=*-*-01,16 07:30:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+
 systemctl daemon-reload
-systemctl enable --now cc-backup.timer
+systemctl enable --now cc-backup.timer cc-pages-all.timer
 
 # An exact version and digest, from the stable branch.  The old tag,
 # 1.27-alpine, was a branch that nginx no longer fixes, and its last update was
@@ -230,3 +290,7 @@ docker run -d \
   -v ./origin-key.pem:/etc/nginx/certs/origin-key.pem:ro \
   -v staticfiles:/staticfiles:ro \
   nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+
+# nginx is new, so its cache is empty.  Fill it.  The pending scope is "all",
+# from deploy-web.sh above.
+systemctl restart --no-block cc-pages.service

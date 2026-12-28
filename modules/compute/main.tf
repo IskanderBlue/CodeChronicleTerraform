@@ -99,6 +99,8 @@ resource "google_compute_instance" "app" {
       deploy_script = templatefile("${path.module}/deploy-web.sh.tftpl", {
         app_image = var.app_image
       })
+      refresh_script = file("${path.module}/refresh-pages.py")
+      domain         = var.domain
     })
   }
 

@@ -13,8 +13,12 @@ if [ -z "$IMAGE" ]; then
   IMAGE="$DEFAULT_IMAGE"
 fi
 
+# The pages that the new image can change: all, none, or paths with commas.
+# The deploy workflow finds them (scripts/page_cache_scope.py in the app).
+PAGES="$${2:-all}"
+
 if [ -z "$IMAGE" ]; then
-  echo "Usage: deploy-web.sh <image>"
+  echo "Usage: deploy-web.sh <image> [pages]"
   exit 1
 fi
 
@@ -30,14 +34,16 @@ docker run -d \
   -v staticfiles:/app/staticfiles \
   "$IMAGE"
 
-# Clear the nginx page cache, because the new image can render the read pages
-# differently.  Nothing checks a cached page against the app, so without this
-# the old markup stays for up to 7 days.  The restart makes nginx rebuild its
-# cache index from the empty directory, so its size count stays correct.
-# The old web container is already gone, so no old page can refill the cache.
-# On the first boot nginx does not exist yet, which is why a failure is ignored.
-docker exec codechroniclenet-nginx find /var/cache/nginx/pages -mindepth 1 -delete 2>/dev/null || true
-docker restart codechroniclenet-nginx >/dev/null 2>&1 || true
+# Replace the cached pages that the new image can change, one at a time.  Do not
+# empty the cache here.  An empty cache sends every crawler to the database at
+# once: on 27 December 2026, one crawler then got 165 timeouts in five minutes.
+# The old web container is already gone, so no old page can come back.
+#
+# On the first boot the service does not exist yet, and startup.sh starts it
+# later.  Another failure must not fail the deploy: the app already runs.  The
+# timer then replaces the pages.
+/usr/bin/python3 /home/codechroniclenet/refresh-pages.py --request "$PAGES" ||
+  echo "WARNING: the page refresh did not start" >&2
 
 # Every deploy pulls a new SHA-tagged image, so no tag is ever reused and
 # nothing is ever implicitly replaced.  Without this the disk fills: 38 images
