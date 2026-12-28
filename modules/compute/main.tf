@@ -48,6 +48,12 @@ resource "google_project_iam_member" "log_writer" {
   member  = "serviceAccount:${google_service_account.vm.email}"
 }
 
+resource "google_project_iam_member" "error_reporting_writer" {
+  project = var.project_id
+  role    = "roles/errorreporting.writer"
+  member  = "serviceAccount:${google_service_account.vm.email}"
+}
+
 resource "google_compute_address" "static" {
   name    = "codechroniclenet-ip"
   project = var.project_id
